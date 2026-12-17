@@ -8,3 +8,6 @@ description = "Shared-memory cabin bus (settings + live game state) between laun
 
 [dependencies]
 cabin-dsp.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
