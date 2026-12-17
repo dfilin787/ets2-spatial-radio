@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Cabin Radio V2</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <div class="container">
+      <!-- Header -->
+      <header>
+        <div class="logo">🔊</div>
+        <div>
+          <h1>Cabin Radio <span class="v2">V2</span></h1>
+          <div class="subtitle">4.1 spatial audio · ETS2 / ATS · players</div>
+        </div>
+        <button id="lang-btn">RU</button>
+      </header>
+
+      <!-- Game card -->
+      <div class="card">
+        <div class="card-title" data-i18n="game">GAME</div>
+        <div class="game-switch">
+          <button id="btn-ets2" class="active">ETS2</button>
+          <button id="btn-ats">ATS</button>
+        </div>
+        <div class="path" id="game-path">…</div>
+        <div style="margin-top: 12px">
+          <button class="launch-btn" id="btn-launch">
+            <span data-i18n="launch">Launch via Steam</span>
+          </button>
+          <div class="btn-row">
+            <button id="btn-attach" data-i18n="attach">Attach</button>
+            <button id="btn-plugin" data-i18n="plugin">Install plugin</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Sound card -->
+      <div class="card">
+        <div class="card-title" data-i18n="sound">SOUND</div>
+        <div class="presets" id="presets"></div>
+        <div class="slider-row">
+          <label>
+            <span data-i18n="intensity">Cabin effect</span>
+            <span class="val" id="val-intensity">72%</span>
+          </label>
+          <input type="range" id="sl-intensity" min="0" max="100" value="72" />
+        </div>
+        <div class="slider-row">
+          <label>
+            <span data-i18n="rear">Rear speakers</span>
+            <span class="val" id="val-rear">75%</span>
+          </label>
+          <input type="range" id="sl-rear" min="0" max="100" value="75" />
+        </div>
+        <div class="slider-row">
+          <label>
+            <span data-i18n="position">Dashboard position</span>
+            <span class="val" id="val-position">center</span>
+          </label>
+          <input type="range" id="sl-position" min="-100" max="100" value="12" />
+        </div>
+      </div>
+
+      <!-- Players card -->
+      <div class="card">
+        <div class="card-title">
+          <span data-i18n="players">MUSIC PLAYERS</span>
+          <button class="refresh-btn" id="btn-refresh">↻</button>
+        </div>
+        <div id="players-list">
+          <div class="empty-state" data-i18n="noPlayers">No supported players running…</div>
+        </div>
+      </div>
+
+      <!-- Status -->
+      <div id="status"></div>
+
+      <footer>GPL-3.0 · based on ets2-spatial-radio by uawannacry</footer>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,21 @@
+[package]
+name = "cabin-launcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Cabin Radio V2 launcher (egui)"
+
+[[bin]]
+name = "cabin-launcher"
+path = "src/main.rs"
+
+[dependencies]
+cabin-dsp.workspace = true
+cabin-shared.workspace = true
+cabin-i18n.workspace = true
+cabin-inject.workspace = true
+eframe = "0.28"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

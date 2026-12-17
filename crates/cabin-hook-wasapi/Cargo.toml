@@ -1,0 +1,17 @@
+[package]
+name = "cabin-hook-wasapi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Injected DLL: WASAPI render hook that runs player audio through the 4.1 cabin DSP"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+cabin-dsp.workspace = true
+cabin-shared.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

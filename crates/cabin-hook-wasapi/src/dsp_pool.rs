@@ -1,0 +1,118 @@
+//! DSP instance pool: one CabinDSPState per audio stream, plus settings from
+//! the shared bus.
+
+#![cfg(windows)]
+
+use cabin_dsp::state::CabinDSPState;
+use cabin_dsp::CabinSettings;
+use cabin_shared::BusReader;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+static STATE: OnceLock<Mutex<CabinDSPState>> = OnceLock::new();
+static READER: OnceLock<Mutex<Option<BusReader>>> = OnceLock::new();
+static LAST_GENERATION: AtomicU64 = AtomicU64::new(0);
+static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn state() -> &'static Mutex<CabinDSPState> {
+    STATE.get_or_init(|| Mutex::new(CabinDSPState::new()))
+}
+
+fn reader() -> &'static Mutex<Option<BusReader>> {
+    READER.get_or_init(|| Mutex::new(BusReader::open()))
+}
+
+/// Latest settings from the launcher's shared bus (or defaults).
+pub fn current_settings() -> CabinSettings {
+    let mut guard = match reader().lock() {
+        Ok(g) => g,
+        Err(_) => return CabinSettings::default(),
+    };
+    if guard.is_none() {
+        *guard = BusReader::open();
+    }
+    if let Some(r) = guard.as_ref() {
+        if let Some(cfg) = r.read() {
+            if cfg.generation as u64 != LAST_GENERATION.load(Ordering::Relaxed) {
+                LAST_GENERATION.store(cfg.generation as u64, Ordering::Relaxed);
+                let mut st = match state().lock() {
+                    Ok(s) => s,
+                    Err(_) => return cfg.settings,
+                };
+                st.set_crossfeed(cfg.settings.crossfeed);
+            }
+            return cfg.settings;
+        }
+    }
+    CabinSettings::default()
+}
+
+/// Feed one interleaved stereo block through the DSP.
+pub fn process_stereo(data: &mut [f32]) {
+    process(data);
+}
+
+/// Multichannel: process first stereo pair, pass the rest through untouched.
+pub fn process_multichannel(data: &mut [f32], channels: usize) {
+    if channels < 2 {
+        return;
+    }
+    let frames = data.len() / channels;
+    if let Ok(mut st) = state().lock() {
+        let s = current_settings();
+        st.set_crossfeed(s.crossfeed);
+        let mut tmp = [0.0f32; 2];
+        for i in 0..frames {
+            let base = i * channels;
+            tmp[0] = data[base];
+            tmp[1] = data[base + 1];
+            st.process_interleaved(&mut tmp, 1, 2);
+            data[base] = tmp[0];
+            data[base + 1] = tmp[1];
+        }
+    }
+}
+
+/// Feed one interleaved stereo block through the DSP.
+pub fn process(data: &mut [f32]) {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let s = current_settings();
+    if let Ok(mut st) = state().lock() {
+        st.set_crossfeed(s.crossfeed);
+        st.process_stereo(data);
+    }
+}
+
+pub fn disable() {
+    ENABLED.store(false, Ordering::Relaxed);
+}
+
+pub fn enable() {
+    ENABLED.store(true, Ordering::Relaxed);
+}
+
+/// Log file next to the game hook's log (%LOCALAPPDATA%\Cabin Radio V2).
+pub fn log(msg: &str) {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    let base = match std::env::var_os("LOCALAPPDATA") {
+        Some(b) => std::path::PathBuf::from(b),
+        None => return,
+    };
+    let dir = base.join("Cabin Radio V2");
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("wasapi-hook.log"))
+    {
+        let _ = writeln!(f, "[{}] {}", std::process::id(), msg);
+    }
+}
+
+#[macro_export]
+macro_rules! wlog {
+    ($($arg:tt)*) => { $crate::dsp_pool::log(&format!($($arg)*)) };
+}

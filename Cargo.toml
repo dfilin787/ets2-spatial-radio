@@ -6,6 +6,8 @@ members = [
     "crates/cabin-i18n",
     "crates/cabin-inject",
     "crates/cabin-hook-game",
+    "crates/cabin-hook-wasapi",
+    "crates/cabin-launcher",
 ]
 
 [workspace.package]
@@ -32,6 +34,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
+    "Win32_System_Com",
+    "Win32_Media_Audio",
 ] }
 
 [profile.release]

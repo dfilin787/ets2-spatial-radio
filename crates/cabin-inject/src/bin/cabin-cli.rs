@@ -44,6 +44,12 @@ fn main() {
                 }
             }
         }
+        "steam" => {
+            match cabin_inject::find_steam_exe() {
+                Some(p) => println!("steam exe: {}", p.display()),
+                None => println!("steam NOT found"),
+            }
+        }
         "launch" => {
             let exe = args.get(2).expect("exe-name");
             let dll = args.get(3).expect("dll-path");

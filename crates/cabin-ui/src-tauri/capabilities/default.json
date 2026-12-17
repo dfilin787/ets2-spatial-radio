@@ -1,0 +1,16 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Launcher capabilities",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "opener:default",
+    "shell:allow-execute",
+    "shell:allow-open",
+    "fs:allow-read-all",
+    "fs:allow-write-all",
+    "process:allow-list",
+    "process:allow-open"
+  ]
+}
