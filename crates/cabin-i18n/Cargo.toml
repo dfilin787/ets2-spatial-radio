@@ -1,0 +1,9 @@
+[package]
+name = "cabin-i18n"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "EN/RU localization for the Cabin Radio launcher and strings"
+
+[dependencies]

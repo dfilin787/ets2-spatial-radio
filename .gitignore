@@ -15,6 +15,11 @@ ETS2CabinDSP.dll
 *.zip
 dist/
 
+# Rust
+/target/
+**/*.rs.bk
+
+
 # Compiler & OS cache
 .module-cache/
 .DS_Store

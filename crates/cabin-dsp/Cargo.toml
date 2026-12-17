@@ -1,0 +1,9 @@
+[package]
+name = "cabin-dsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "4.1-cabin 3D spatial audio DSP core (port of LiveCabinDSP.c)"
+
+[dependencies]

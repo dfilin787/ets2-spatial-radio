@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cabin-dsp",
+    "crates/cabin-shared",
+    "crates/cabin-i18n",
+    # cabin-inject / hook / launcher crates are Windows-only and added as
+    # members in later milestones once the DSP core is verified.
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+authors = ["dfilin787", "uawannacry (original ets2-spatial-radio)"]
+repository = "https://github.com/dfilin787/ets2-spatial-radio"
+
+[workspace.dependencies]
+cabin-dsp = { path = "crates/cabin-dsp" }
+cabin-shared = { path = "crates/cabin-shared" }
+cabin-i18n = { path = "crates/cabin-i18n" }
+cabin-inject = { path = "crates/cabin-inject" }
+
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_Memory",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_SystemServices",
+    "Win32_Security",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
