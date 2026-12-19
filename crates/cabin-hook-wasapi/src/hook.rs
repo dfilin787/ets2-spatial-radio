@@ -27,12 +27,13 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-pub const BUILD_TAG: &str = "2026-12-20-live-settings-1";
+pub const BUILD_TAG: &str = "2026-12-20-enum-path-1";
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static GETBUFFER_CALLS: AtomicUsize = AtomicUsize::new(0);
 static GETBUFFER_FRAMES: AtomicUsize = AtomicUsize::new(0);
-static NEXT_LOG_AT: AtomicUsize = AtomicUsize::new(0);
+static NEXT_LOG_AT: AtomicUsize = AtomicUsize::new(2048);
+static SEEN_VTABLES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static CHANNELS: AtomicUsize = AtomicUsize::new(2);
 static ORIGINAL_COCREATE: AtomicUsize = AtomicUsize::new(0);
 static SAMPLE_RATE: AtomicUsize = AtomicUsize::new(48000);
@@ -111,6 +112,70 @@ static ORIGINAL_INITIALIZE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_GET_BUFFER_SIZE: AtomicUsize = AtomicUsize::new(0);
 /// Original IMMDevice::Activate (stored when we patch a device).
 static ORIGINAL_ACTIVATE: AtomicUsize = AtomicUsize::new(0);
+/// Original IMMDeviceEnumerator::EnumAudioEndpoints.
+static ORIGINAL_ENUM_ENDPOINTS: AtomicUsize = AtomicUsize::new(0);
+/// Original IMMDeviceCollection::GetItem.
+static ORIGINAL_GET_ITEM: AtomicUsize = AtomicUsize::new(0);
+static COLLECTION_GET_ITEM_PATCHED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+unsafe extern "system" fn hooked_enum_audio_endpoints(
+    this: *mut c_void,
+    data_flow: i32,
+    role: u32,
+    out: *mut *mut c_void,
+) -> i32 {
+    let orig = ORIGINAL_ENUM_ENDPOINTS.load(Ordering::Acquire);
+    let f: unsafe extern "system" fn(*mut c_void, i32, u32, *mut *mut c_void) -> i32 =
+        std::mem::transmute(orig);
+    let hr = f(this, data_flow, role, out);
+    if hr == 0 && !(*out).is_null() {
+        patch_collection_get_item(*out);
+    }
+    hr
+}
+
+/// IMMDeviceCollection vtable: [3]=GetCount, [4]=GetItem
+unsafe fn patch_collection_get_item(collection: *mut c_void) {
+    {
+        let seen = COLLECTION_GET_ITEM_PATCHED.lock().unwrap();
+        if seen.contains(&(collection as usize)) {
+            return;
+        }
+    }
+    let vtbl = *(collection as *mut *mut usize);
+    let slot = vtbl.add(4) as *mut usize;
+    let mut old = 0u32;
+    let page = ((slot as usize) & !0xFFF) as *const c_void;
+    if windows_sys::Win32::System::Memory::VirtualProtect(
+        page, 4096,
+        windows_sys::Win32::System::Memory::PAGE_READWRITE,
+        &mut old,
+    ) == 0
+    {
+        return;
+    }
+    let orig = slot.read();
+    slot.write(hooked_get_item as usize);
+    windows_sys::Win32::System::Memory::VirtualProtect(page, 4096, old, &mut old);
+    ORIGINAL_GET_ITEM.store(orig, Ordering::Release);
+    COLLECTION_GET_ITEM_PATCHED.lock().unwrap().push(collection as usize);
+    wlog!("IMMDeviceCollection::GetItem hooked @ {collection:p}");
+}
+
+unsafe extern "system" fn hooked_get_item(
+    this: *mut c_void,
+    index: u32,
+    out: *mut *mut c_void,
+) -> i32 {
+    let orig = ORIGINAL_GET_ITEM.load(Ordering::Acquire);
+    let f: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+        std::mem::transmute(orig);
+    let hr = f(this, index, out);
+    if hr == 0 && !(*out).is_null() {
+        patch_device_activate(*out);
+    }
+    hr
+}
 
 /// Drive the full hook chain on a live enumerator object.
 unsafe fn drive_chain(enumerator: *mut c_void) {
@@ -429,7 +494,28 @@ unsafe extern "system" fn hooked_cocreate(
 /// GetBuffer hook.
 unsafe fn patch_enumerator_device_path(enumerator: *mut c_void) {
     let vtbl = *(enumerator as *mut *mut usize);
-    // [3] EnumAudioEndpoints, [4] GetDefaultAudioEndpoint
+
+    // EnumAudioEndpoints (slot 3): foobar2000 and friends build their device
+    // list here and Activate() the user-selected device — this is the main
+    // path for "WASAPI Shared" output. Route its devices through
+    // patch_device_activate as well, via a hooked IMMDeviceCollection::GetItem.
+    let enum_slot = vtbl.add(3) as *mut usize;
+    let mut old_e = 0u32;
+    let page_e = ((enum_slot as usize) & !0xFFF) as *const c_void;
+    if windows_sys::Win32::System::Memory::VirtualProtect(
+        page_e, 4096,
+        windows_sys::Win32::System::Memory::PAGE_READWRITE,
+        &mut old_e,
+    ) != 0
+    {
+        let orig_enum = enum_slot.read();
+        enum_slot.write(hooked_enum_audio_endpoints as usize);
+        windows_sys::Win32::System::Memory::VirtualProtect(page_e, 4096, old_e, &mut old_e);
+        ORIGINAL_ENUM_ENDPOINTS.store(orig_enum, Ordering::Release);
+        wlog!("EnumAudioEndpoints hooked (orig {orig_enum:#x})");
+    }
+
+    // GetDefaultAudioEndpoint (slot 4)
     let slot = vtbl.add(4) as *mut usize;
     let mut old = 0u32;
     let page = ((slot as usize) & !0xFFF) as *const c_void;
@@ -514,7 +600,8 @@ unsafe extern "system" fn hooked_activate(
     let hr = f(this, iid, ctx, params, out);
 
     if hr == 0 && !(*out).is_null() && !iid.is_null() && (*iid).data1 == IID_IAUDIOCLIENT.data1 {
-        wlog!("player activated IAudioClient @ {:p}", *out);
+        let cvt = *( (*out) as *mut *mut usize) as usize;
+        wlog!("IAudioClient activated @ {:p} (vtable {cvt:#x})", *out);
         patch_audio_client_get_service(*out);
         // Read the mix format for channel count if we can (no Initialize! just
         // GetMixFormat, which is allowed pre-Initialize).
@@ -584,7 +671,7 @@ unsafe extern "system" fn hooked_get_service(
     let hr = f(this, iid, out);
 
     if hr == 0 && !(*out).is_null() && !iid.is_null() && (*iid).data1 == IID_IAUDIORENDERCLIENT.data1 {
-        wlog!("player obtained IAudioRenderClient @ {:p} — patching GetBuffer", *out);
+        wlog!("render client obtained @ {:p} — patching GetBuffer (class + instance)", *out);
         patch_render_get_buffer(*out);
     }
     hr
@@ -637,14 +724,21 @@ unsafe extern "system" fn hooked_get_buffer(
             dsp_pool::process_multichannel(slice, ch);
         }
 
-        // Audio-flow heartbeat: log every 4096 calls so we can SEE the hook
-        // is actually in the render path.
+        // Audio-flow heartbeat: honest counter, log every 2048 calls.
         let calls = GETBUFFER_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
         GETBUFFER_FRAMES.fetch_add(frames as usize, Ordering::Relaxed);
         if calls >= NEXT_LOG_AT.load(Ordering::Relaxed) {
-            NEXT_LOG_AT.store(calls + 4096, Ordering::Relaxed);
+            NEXT_LOG_AT.store(calls + 2048, Ordering::Relaxed);
             let total_frames = GETBUFFER_FRAMES.load(Ordering::Relaxed);
             wlog!("audio flowing: {calls} GetBuffer calls, {total_frames} frames processed");
+        }
+        // First call per vtable = which client class actually renders.
+        let vt = unsafe { *(this as *mut *mut usize) } as usize;
+        if let Ok(mut seen) = SEEN_VTABLES.lock() {
+            if !seen.contains(&vt) {
+                seen.push(vt);
+                wlog!("GetBuffer call from vtable {vt:#x}");
+            }
         }
     }
     hr
