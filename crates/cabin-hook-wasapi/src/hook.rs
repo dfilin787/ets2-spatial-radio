@@ -27,7 +27,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-pub const BUILD_TAG: &str = "2026-12-20-noprobe-init-1";
+pub const BUILD_TAG: &str = "2026-12-20-classwide-1";
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static GETBUFFER_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -584,16 +584,19 @@ unsafe extern "system" fn hooked_activate(
 }
 
 static ORIGINAL_GET_SERVICE: AtomicUsize = AtomicUsize::new(0);
-static CLIENT_GET_SERVICE_PATCHED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// The class vtable (shared by every IAudioClient instance) once patched.
+static CLIENT_CLASS_VTABLE: AtomicUsize = AtomicUsize::new(0);
 
 unsafe fn patch_audio_client_get_service(client: *mut c_void) {
-    {
-        let seen = CLIENT_GET_SERVICE_PATCHED.lock().unwrap();
-        if seen.contains(&(client as usize)) {
-            return;
-        }
+    let vtbl = *(client as *mut *mut usize) as usize;
+    // All IAudioClient instances in the process share ONE COM vtable; patch
+    // it once. Instance-guarded patching misses clients created before us
+    // through other paths — exactly what happened with foobar2000.
+    if CLIENT_CLASS_VTABLE.load(Ordering::SeqCst) == vtbl {
+        return;
     }
-    let vtbl = *(client as *mut *mut usize);
+    CLIENT_CLASS_VTABLE.store(vtbl, Ordering::SeqCst);
+    let vtbl = vtbl as *mut usize;
     // IAudioClient: [3] Initialize — capture the player's actual format.
     let init_slot = vtbl.add(3) as *mut usize;
     let mut old0 = 0u32;
@@ -626,8 +629,7 @@ unsafe fn patch_audio_client_get_service(client: *mut c_void) {
     slot.write(hooked_get_service as usize);
     windows_sys::Win32::System::Memory::VirtualProtect(page, 4096, old, &mut old);
     ORIGINAL_GET_SERVICE.store(orig, Ordering::Release);
-    CLIENT_GET_SERVICE_PATCHED.lock().unwrap().push(client as usize);
-    wlog!("IAudioClient::GetService hooked @ {client:p}");
+    wlog!("IAudioClient::GetService hooked class-wide (vtable {vtbl:#x})");
 }
 
 unsafe extern "system" fn hooked_get_service(
