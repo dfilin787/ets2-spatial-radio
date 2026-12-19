@@ -243,48 +243,16 @@ unsafe fn drive_chain(enumerator: *mut c_void) {
     }
     wlog!("auto-chain: probe client @ {client:p}");
 
-    // 4. Read mix format (allowed pre-Initialize), then patch GetService.
+    // 4. Patch GetService on the probe client. IMPORTANT: we do NOT call
+    // Initialize on it — opening a second shared stream on the device while
+    // the player is playing forces the audio engine to reconfigure and can
+    // kill/recreate the player's stream (observed: decoder failures right
+    // after startup). The format now comes from the player's own Initialize
+    // (hooked), and the class-wide GetBuffer patch lands from the PLAYER's
+    // render client via hooked_get_service.
     read_mix_format_channels(client);
     patch_audio_client_get_service(client);
-
-    // 5. Initialize OUR client (shared, 200 ms) and fetch a render client so
-    //    the class-wide GetBuffer patch lands.
-    type InitializeFn = unsafe extern "system" fn(
-        *mut c_void, i32, u32, i64, i64, *mut c_void, *const c_void,
-    ) -> i32;
-    let vtbl = *(client as *mut *mut usize);
-    let init_fn: InitializeFn = std::mem::transmute(*vtbl.add(3));
-    type GetMixFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
-    let get_mix: GetMixFn = std::mem::transmute(*vtbl.add(8));
-    let mut fmt: *mut c_void = std::ptr::null_mut();
-    if get_mix(client, &mut fmt) != 0 || fmt.is_null() {
-        wlog!("auto-chain: GetMixFormat failed");
-        return;
-    }
-    let hr = init_fn(client, 0, 0, 2_000_000, 0, fmt, std::ptr::null());
-    crate::com::CoTaskMemFree(fmt);
-    if hr != 0 {
-        wlog!("auto-chain: Initialize -> 0x{hr:08x}");
-        return;
-    }
-
-    type GetServiceFn = unsafe extern "system" fn(
-        *mut c_void,
-        *const windows_sys::core::GUID,
-        *mut *mut c_void,
-    ) -> i32;
-    let get_service: GetServiceFn = std::mem::transmute(*vtbl.add(14));
-
-    let mut render: *mut c_void = std::ptr::null_mut();
-    let hr = get_service(client, &IID_IAUDIORENDERCLIENT, &mut render);
-    if hr != 0 || render.is_null() {
-        wlog!("auto-chain: GetService(IAudioRenderClient) -> 0x{hr:08x}");
-        return;
-    }
-    wlog!("auto-chain: render client @ {render:p}");
-
-    // 6. Land the class-wide GetBuffer patch. Done!
-    patch_render_get_buffer(render);
+    wlog!("auto-chain: waiting for the player's own render client to land the vtable patch");
 }
 
 // ---------------------------------------------------------------------------
