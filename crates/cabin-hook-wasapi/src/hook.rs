@@ -27,7 +27,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-pub const BUILD_TAG: &str = "2026-12-20-releasebuffer-5-lockfree";
+pub const BUILD_TAG: &str = "2026-12-20-noprobe-init-1";
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static GETBUFFER_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -764,9 +764,10 @@ unsafe extern "system" fn hooked_release_buffer(this: *mut c_void, frames_writte
     // AUDCLNT_BUFFERFLAGS_SILENT = 0x1 — buffer content is undefined silence.
     let is_silent = (flags & 0x1) != 0;
 
-    // Pop the matching capture FIRST and drop the lock before any heavy work
-    // (the audio thread must never wait on file IO or DSP under a lock other
-    // threads need).
+    // Pop the matching capture FIRST and drop the lock before any heavy work.
+    // CRITICAL: the queue is keyed by client (`this`). The process hosts
+    // SEVERAL render clients (the player's and our own probe); their buffers
+    // have different sizes — pairing across clients corrupts the heap.
     let entry: Option<(usize, u32, usize)> = {
         let key = this as usize;
         match PENDING.lock() {
