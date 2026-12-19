@@ -27,7 +27,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-pub const BUILD_TAG: &str = "2026-12-20-releasebuffer-1";
+pub const BUILD_TAG: &str = "2026-12-20-releasebuffer-2";
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static GETBUFFER_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -755,23 +755,29 @@ unsafe extern "system" fn hooked_get_buffer(
     hr
 }
 
-/// ReleaseBuffer: the player has written its samples — process them NOW.
-unsafe extern "system" fn hooked_release_buffer(this: *mut c_void, flags: u32) -> i32 {
+/// IAudioRenderClient::ReleaseBuffer(UINT32 framesWritten, DWORD flags).
+/// The player has finished writing its samples — process them NOW, then
+/// forward the ORIGINAL argument order (frames first!).
+unsafe extern "system" fn hooked_release_buffer(this: *mut c_void, frames_written: u32, flags: u32) -> i32 {
+    // AUDCLNT_BUFFERFLAGS_SILENT = 0x1 — buffer content is undefined silence.
+    let is_silent = (flags & 0x1) != 0;
+
     let mut entry: Option<(usize, u32, usize)> = None;
     let key = this as usize;
     if let Ok(mut pending) = PENDING.lock() {
         if let Some(pos) = pending.iter().position(|(t, _, _, _)| *t == key) {
-            let (_, d, frames, ch) = pending.remove(pos);
-            entry = Some((d, frames, ch));
+            let (_, d, gch, _) = pending.remove(pos);
+            // Trust the capture's channel count; frames = frames_written here.
+            entry = Some((d, frames_written, gch as usize)); // types: (usize, u32, usize)
         }
     }
+
     if let Some((data_ptr, frames, ch)) = entry {
         let data = data_ptr as *mut u8;
-        if flags & 1 == 0 && frames > 0 && !data.is_null() {
-            // flags bit 0 = AUDCLNT_BUFFERFLAGS_SILENT — skip processing.
+        if !is_silent && frames > 0 && !data.is_null() {
             let len = frames as usize * ch;
             let slice = std::slice::from_raw_parts_mut(data as *mut f32, len);
-            let _ = current_settings_hot();
+            let _ = dsp_pool::current_settings();
             if ch == 2 {
                 dsp_pool::process_stereo(slice);
             } else {
@@ -790,10 +796,11 @@ unsafe extern "system" fn hooked_release_buffer(this: *mut c_void, flags: u32) -
     }
     let orig = ORIGINAL_RELEASE_BUFFER.load(Ordering::Acquire);
     if orig == 0 {
-        return 0; // unhooked passthrough
+        // Not hooked (shouldn't happen); emulate correct passthrough.
+        return 0;
     }
-    let f: unsafe extern "system" fn(*mut c_void, u32) -> i32 = std::mem::transmute(orig);
-    f(this, flags)
+    let f: unsafe extern "system" fn(*mut c_void, u32, u32) -> i32 = std::mem::transmute(orig);
+    f(this, frames_written, flags)
 }
 
 #[inline]
