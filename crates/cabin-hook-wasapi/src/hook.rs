@@ -629,7 +629,7 @@ unsafe fn patch_audio_client_get_service(client: *mut c_void) {
     slot.write(hooked_get_service as usize);
     windows_sys::Win32::System::Memory::VirtualProtect(page, 4096, old, &mut old);
     ORIGINAL_GET_SERVICE.store(orig, Ordering::Release);
-    wlog!("IAudioClient::GetService hooked class-wide (vtable {vtbl:#x})");
+    wlog!("IAudioClient::GetService hooked class-wide (vtable {:p})", vtbl as *mut usize);
 }
 
 unsafe extern "system" fn hooked_get_service(
