@@ -27,7 +27,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-pub const BUILD_TAG: &str = "2026-12-20-releasebuffer-3-bounds";
+pub const BUILD_TAG: &str = "2026-12-20-releasebuffer-4-safe";
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static GETBUFFER_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -777,14 +777,22 @@ unsafe extern "system" fn hooked_release_buffer(this: *mut c_void, frames_writte
         // Hard safety bound: never read beyond what GetBuffer actually
         // allocated. frames_written must be <= captured_frames; clamp anyway.
         let frames = frames_written.min(captured_frames);
+        // Channel sanity: the mix format said 2ch; a wild ch here means a
+        // corrupted entry — skip rather than risk OOB.
+        let ch = ch.clamp(2, 8);
         if !is_silent && frames > 0 && !data.is_null() && ch >= 2 {
             let len = frames as usize * ch as usize;
             let slice = std::slice::from_raw_parts_mut(data as *mut f32, len);
             let _ = dsp_pool::current_settings();
-            if ch == 2 {
-                dsp_pool::process_stereo(slice);
-            } else {
-                dsp_pool::process_multichannel(slice, ch as usize);
+            let process_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if ch == 2 {
+                    dsp_pool::process_stereo(slice);
+                } else {
+                    dsp_pool::process_multichannel(slice, ch as usize);
+                }
+            }));
+            if process_result.is_err() {
+                wlog!("DSP panic caught — processing skipped for this block");
             }
             let calls = GETBUFFER_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
             GETBUFFER_FRAMES.fetch_add(frames as usize, Ordering::Relaxed);
