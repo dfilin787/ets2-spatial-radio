@@ -27,11 +27,12 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-pub const BUILD_TAG: &str = "2024-12-19-attach-mode-2-autochain";
+pub const BUILD_TAG: &str = "2024-12-20-rate-aware-1";
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static CHANNELS: AtomicUsize = AtomicUsize::new(2);
 static ORIGINAL_COCREATE: AtomicUsize = AtomicUsize::new(0);
+static SAMPLE_RATE: AtomicUsize = AtomicUsize::new(48000);
 
 const CLSID_MMDEVICEENUMERATOR: windows_sys::core::GUID =
     windows_sys::core::GUID::from_u128(0xbcde0395_e52f_467c_8e3d_c4579291692e);
@@ -101,6 +102,10 @@ unsafe fn worker() {
 
 /// Original GetDefaultAudioEndpoint (stored when we patch the enumerator).
 static ORIGINAL_GET_DEFAULT: AtomicUsize = AtomicUsize::new(0);
+/// Original IAudioClient::Initialize (stored per client patch).
+static ORIGINAL_INITIALIZE: AtomicUsize = AtomicUsize::new(0);
+/// Original IAudioClient::GetBufferSize (slot 4) for frame-rate derivation.
+static ORIGINAL_GET_BUFFER_SIZE: AtomicUsize = AtomicUsize::new(0);
 /// Original IMMDevice::Activate (stored when we patch a device).
 static ORIGINAL_ACTIVATE: AtomicUsize = AtomicUsize::new(0);
 
@@ -526,6 +531,22 @@ unsafe fn patch_audio_client_get_service(client: *mut c_void) {
         }
     }
     let vtbl = *(client as *mut *mut usize);
+    // IAudioClient: [3] Initialize — capture the player's actual format.
+    let init_slot = vtbl.add(3) as *mut usize;
+    let mut old0 = 0u32;
+    let page0 = ((init_slot as usize) & !0xFFF) as *const c_void;
+    if windows_sys::Win32::System::Memory::VirtualProtect(
+        page0, 4096,
+        windows_sys::Win32::System::Memory::PAGE_READWRITE,
+        &mut old0,
+    ) != 0
+    {
+        let orig_init = init_slot.read();
+        init_slot.write(hooked_initialize as usize);
+        windows_sys::Win32::System::Memory::VirtualProtect(page0, 4096, old0, &mut old0);
+        ORIGINAL_INITIALIZE.store(orig_init, Ordering::Release);
+        wlog!("IAudioClient::Initialize hooked (format capture)");
+    }
     // IAudioClient: [14] GetService
     let slot = vtbl.add(14) as *mut usize;
     let mut old = 0u32;
@@ -612,6 +633,34 @@ unsafe extern "system" fn hooked_get_buffer(
         } else {
             dsp_pool::process_multichannel(slice, ch);
         }
+    }
+    hr
+}
+
+/// Capture the player's actual render format (sample rate!) at Initialize time.
+unsafe extern "system" fn hooked_initialize(
+    this: *mut c_void,
+    share_mode: i32,
+    flags: u32,
+    buffer_duration: i64,
+    periodicity: i64,
+    format: *mut c_void,
+    session_guid: *const c_void,
+) -> i32 {
+    let orig = ORIGINAL_INITIALIZE.load(Ordering::Acquire);
+    let f: unsafe extern "system" fn(
+        *mut c_void, i32, u32, i64, i64, *mut c_void, *const c_void,
+    ) -> i32 = std::mem::transmute(orig);
+    let hr = f(this, share_mode, flags, buffer_duration, periodicity, format, session_guid);
+    if hr == 0 && !format.is_null() {
+        // WAVEFORMATEX: [0]=wFormatTag [1]=nChannels [2]=nSamplesPerSec(u32)
+        let ch = *(format as *const u16).add(1) as usize;
+        let rate = *(format as *const u32).add(1);
+        if rate >= 8000 && rate <= 768_000 {
+            crate::dsp_pool::set_sample_rate(rate as usize);
+            wlog!("player render format: {ch} ch @ {rate} Hz (DSP retuned)");
+        }
+        CHANNELS.store(ch.max(2), Ordering::Relaxed);
     }
     hr
 }

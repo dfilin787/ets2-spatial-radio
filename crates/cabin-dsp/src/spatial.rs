@@ -60,6 +60,19 @@ pub fn compute_spatial_targets(
     wnd_left: f32,
     wnd_right: f32,
 ) -> SpatialTargets {
+    compute_spatial_targets_fs(settings, rot_rad, cabin_out, wnd_left, wnd_right, 48000)
+}
+
+/// Rate-aware variant: delays are specified in samples at the given rate.
+pub fn compute_spatial_targets_fs(
+    settings: &CabinSettings,
+    rot_rad: f32,
+    cabin_out: f32,
+    wnd_left: f32,
+    wnd_right: f32,
+    sample_rate: usize,
+) -> SpatialTargets {
+    let rate_k = 48000.0 / sample_rate.max(1) as f32;
     let s = *settings;
     let pos = s.position;
     let window_open = 0.5 * (wnd_left + wnd_right);
@@ -80,10 +93,10 @@ pub fn compute_spatial_targets(
     // Base acoustic propagation delays in samples at 48 kHz (1 ms = 48 samples):
     //   FL ~0.95 ms, FR ~2.35 ms across the dash, RL ~3.55 ms, RR ~4.85 ms.
     let base_delays = [
-        46.0 + (28.0 * pos),
-        113.0 - (28.0 * pos),
-        170.0 + (14.0 * pos),
-        232.0 - (14.0 * pos),
+        (46.0 + (28.0 * pos)) * rate_k,
+        (113.0 - (28.0 * pos)) * rate_k,
+        (170.0 + (14.0 * pos)) * rate_k,
+        (232.0 - (14.0 * pos)) * rate_k,
     ];
 
     let base_gains = [
@@ -101,8 +114,8 @@ pub fn compute_spatial_targets(
         let az = rel_angle.sin(); // -1 = directly left ear, +1 = directly right ear
         let front_cos = rel_angle.cos(); // +1 = directly in front, -1 = behind
 
-        // Binaural ITD: +/- 15 samples (~0.62 ms interaural span).
-        let itd = 15.0 * az;
+        // Binaural ITD: +/- 15 samples at 48k (~0.62 ms interaural span).
+        let itd = 15.0 * rate_k * az;
         next.delay_l[k] = base_delays[k] + itd;
         next.delay_r[k] = base_delays[k] - itd;
 

@@ -12,6 +12,7 @@ use std::sync::{Mutex, OnceLock};
 static STATE: OnceLock<Mutex<CabinDSPState>> = OnceLock::new();
 static READER: OnceLock<Mutex<Option<BusReader>>> = OnceLock::new();
 static LAST_GENERATION: AtomicU64 = AtomicU64::new(0);
+static SAMPLE_RATE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(48000);
 static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 fn state() -> &'static Mutex<CabinDSPState> {
@@ -20,6 +21,22 @@ fn state() -> &'static Mutex<CabinDSPState> {
 
 fn reader() -> &'static Mutex<Option<BusReader>> {
     READER.get_or_init(|| Mutex::new(BusReader::open()))
+}
+
+/// Report the player's render rate (called from the Initialize hook).
+pub fn set_sample_rate(rate: usize) {
+    SAMPLE_RATE.store(rate, std::sync::atomic::Ordering::Relaxed);
+    // Retune DSP + targets immediately.
+    if let Ok(mut st) = state().lock() {
+        st.set_sample_rate(rate);
+        let s = CabinSettings::default();
+        let t = cabin_dsp::spatial::compute_spatial_targets_fs(&s, 0.0, 0.0, 0.0, 0.0, rate);
+        st.set_target(t);
+    }
+}
+
+pub fn sample_rate() -> usize {
+    SAMPLE_RATE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Latest settings from the launcher's shared bus (or defaults).
@@ -80,6 +97,9 @@ pub fn process(data: &mut [f32]) {
     }
     let s = current_settings();
     if let Ok(mut st) = state().lock() {
+        // Keep DSP tuned to the current rate.
+        let rate = sample_rate();
+        st.set_sample_rate(rate);
         st.set_crossfeed(s.crossfeed);
         st.process_stereo(data);
     }
