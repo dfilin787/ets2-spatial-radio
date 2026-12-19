@@ -27,7 +27,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-pub const BUILD_TAG: &str = "2026-12-20-enum-path-1";
+pub const BUILD_TAG: &str = "2026-12-20-fmt-dump-1";
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static GETBUFFER_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -734,10 +734,33 @@ unsafe extern "system" fn hooked_get_buffer(
         }
         // First call per vtable = which client class actually renders.
         let vt = unsafe { *(this as *mut *mut usize) } as usize;
-        if let Ok(mut seen) = SEEN_VTABLES.lock() {
-            if !seen.contains(&vt) {
-                seen.push(vt);
+        let first_of_burst = calls == 1 || calls % 2048 == 1;
+        if first_of_burst {
+            let new = !SEEN_VTABLES
+                .lock()
+                .map(|mut s| {
+                    let new = !s.contains(&vt);
+                    if new {
+                        s.push(vt);
+                    }
+                    new
+                })
+                .unwrap_or(false);
+            if new {
                 wlog!("GetBuffer call from vtable {vt:#x}");
+            }
+            // Dump raw first samples as f32 and as int32 views: identifies the
+            // actual buffer format (float32 PCM looks like +-0.03 values;
+            // int32-as-f32 looks like astronomical values ~1e9; int16 pairs
+            // look like small ints).
+            unsafe {
+                let f0 = (*data).cast::<f32>().read();
+                let f1 = (*data).cast::<f32>().add(1).read();
+                let i0 = (*data).cast::<i32>().read();
+                let m0 = (*data).cast::<u32>().read();
+                wlog!(
+                    "sample dump: f32=[{f0:.6}, {f1:.6}] i32-as-int={i0} raw=0x{m0:08x}"
+                );
             }
         }
     }
