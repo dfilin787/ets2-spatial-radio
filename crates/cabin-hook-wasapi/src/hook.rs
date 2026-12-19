@@ -27,7 +27,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-pub const BUILD_TAG: &str = "2026-12-20-releasebuffer-4-safe";
+pub const BUILD_TAG: &str = "2026-12-20-releasebuffer-5-lockfree";
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static GETBUFFER_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -742,7 +742,9 @@ unsafe extern "system" fn hooked_get_buffer(
     // between GetBuffer and ReleaseBuffer. Actual DSP runs in ReleaseBuffer.
     if hr == 0 && !data.is_null() && !(*data).is_null() && frames > 0 {
         let ch = CHANNELS.load(Ordering::Relaxed).max(2) as usize;
-        if let Ok(mut pending) = PENDING.lock() {
+        // try_lock: if contested, drop this capture — ReleaseBuffer will find
+        // no entry and skip DSP for the block (better than blocking audio).
+        if let Ok(mut pending) = PENDING.try_lock() {
             // Queue per client: a player can pipeline multiple GetBuffer calls
             // before the matching ReleaseBuffer. FIFO keeps pairs aligned.
             let key = this as usize;
@@ -762,15 +764,22 @@ unsafe extern "system" fn hooked_release_buffer(this: *mut c_void, frames_writte
     // AUDCLNT_BUFFERFLAGS_SILENT = 0x1 — buffer content is undefined silence.
     let is_silent = (flags & 0x1) != 0;
 
-    let mut entry: Option<(usize, u32, usize)> = None;
-    let key = this as usize;
-    if let Ok(mut pending) = PENDING.lock() {
-        if let Some(pos) = pending.iter().position(|(t, _, _, _)| *t == key) {
-            let (_, d, gch, _) = pending.remove(pos);
-            // Trust the capture's channel count; frames = frames_written here.
-            entry = Some((d, frames_written, gch as usize)); // types: (usize, u32, usize)
+    // Pop the matching capture FIRST and drop the lock before any heavy work
+    // (the audio thread must never wait on file IO or DSP under a lock other
+    // threads need).
+    let entry: Option<(usize, u32, usize)> = {
+        let key = this as usize;
+        match PENDING.lock() {
+            Ok(mut pending) => pending
+                .iter()
+                .position(|(t, _, _, _)| *t == key)
+                .map(|pos| {
+                    let (_, d, gch, _) = pending.remove(pos);
+                    (d, frames_written, gch as usize)
+                }),
+            Err(_) => None,
         }
-    }
+    };
 
     if let Some((data_ptr, captured_frames, ch)) = entry {
         let data = data_ptr as *mut u8;
@@ -783,7 +792,6 @@ unsafe extern "system" fn hooked_release_buffer(this: *mut c_void, frames_writte
         if !is_silent && frames > 0 && !data.is_null() && ch >= 2 {
             let len = frames as usize * ch as usize;
             let slice = std::slice::from_raw_parts_mut(data as *mut f32, len);
-            let _ = dsp_pool::current_settings();
             let process_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if ch == 2 {
                     dsp_pool::process_stereo(slice);
@@ -794,6 +802,8 @@ unsafe extern "system" fn hooked_release_buffer(this: *mut c_void, frames_writte
             if process_result.is_err() {
                 wlog!("DSP panic caught — processing skipped for this block");
             }
+            // Heartbeat OUTSIDE any lock; sample read AFTER processing (post-DSP
+            // values prove the effect is applied).
             let calls = GETBUFFER_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
             GETBUFFER_FRAMES.fetch_add(frames as usize, Ordering::Relaxed);
             if calls == 1 || calls >= NEXT_LOG_AT.load(Ordering::Relaxed) {
@@ -801,7 +811,7 @@ unsafe extern "system" fn hooked_release_buffer(this: *mut c_void, frames_writte
                 let total = GETBUFFER_FRAMES.load(Ordering::Relaxed);
                 let f0 = slice[0];
                 let f1 = slice[1.min(slice.len() - 1)];
-                wlog!("audio flowing (ReleaseBuffer DSP): {calls} blocks, {total} frames; sample [{f0:.4},{f1:.4}]");
+                wlog!("audio flowing (ReleaseBuffer DSP): {calls} blocks, {total} frames; post-DSP sample [{f0:.4},{f1:.4}]");
             }
         }
     }

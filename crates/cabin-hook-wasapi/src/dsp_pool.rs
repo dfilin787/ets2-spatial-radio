@@ -63,7 +63,10 @@ pub fn current_settings() -> CabinSettings {
                 let targets = cabin_dsp::spatial::compute_spatial_targets_fs(
                     &cfg.settings, 0.0, 0.0, 0.0, 0.0, rate,
                 );
-                if let Ok(mut st) = state().lock() {
+                // try_lock only: if the audio thread holds state(), SKIP the
+                // update now — the next generation bump will retry. Blocking
+                // here deadlocks the render thread.
+                if let Ok(mut st) = state().try_lock() {
                     st.set_sample_rate(rate);
                     st.set_crossfeed(cfg.settings.crossfeed);
                     st.set_target(targets);
@@ -86,7 +89,6 @@ pub fn process_multichannel(data: &mut [f32], channels: usize) {
         return;
     }
     let frames = data.len() / channels;
-    let _ = current_settings(); // refresh targets if settings changed
     if let Ok(mut st) = state().lock() {
         let mut tmp = [0.0f32; 2];
         for i in 0..frames {
@@ -101,13 +103,15 @@ pub fn process_multichannel(data: &mut [f32], channels: usize) {
 }
 
 /// Feed one interleaved stereo block through the DSP.
+///
+/// DEADLOCK RULE (audio thread): NEVER call current_settings() here — it can
+/// take state().lock() (generation change), and process_stereo() takes it
+/// again below. One lock acquisition per call site, in a fixed order:
+/// settings first (without touching state), then state.
 pub fn process(data: &mut [f32]) {
     if !ENABLED.load(Ordering::Relaxed) {
         return;
     }
-    // current_settings() recomputes targets on generation change; the return
-    // value is only needed to keep the bus reader hot.
-    let _s = current_settings();
     if let Ok(mut st) = state().lock() {
         st.process_stereo(data);
     }
