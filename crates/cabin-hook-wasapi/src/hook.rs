@@ -27,7 +27,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-pub const BUILD_TAG: &str = "2026-12-20-releasebuffer-2";
+pub const BUILD_TAG: &str = "2026-12-20-releasebuffer-3-bounds";
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static GETBUFFER_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -741,16 +741,16 @@ unsafe extern "system" fn hooked_get_buffer(
     // CAPTURE ONLY: the buffer is EMPTY here; the player writes into it
     // between GetBuffer and ReleaseBuffer. Actual DSP runs in ReleaseBuffer.
     if hr == 0 && !data.is_null() && !(*data).is_null() && frames > 0 {
-        let ch = CHANNELS.load(Ordering::Relaxed).max(2);
+        let ch = CHANNELS.load(Ordering::Relaxed).max(2) as usize;
         if let Ok(mut pending) = PENDING.lock() {
-            // Replace stale entry for this client (each client has one buffer).
+            // Queue per client: a player can pipeline multiple GetBuffer calls
+            // before the matching ReleaseBuffer. FIFO keeps pairs aligned.
             let key = this as usize;
-            pending.retain(|(t, _, _, _)| *t != key);
             pending.push((key, *data as usize, frames, ch));
+            if pending.len() > 64 {
+                pending.remove(0); // safety cap
+            }
         }
-        let calls = GETBUFFER_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
-        let _ = calls;
-
     }
     hr
 }
@@ -772,16 +772,19 @@ unsafe extern "system" fn hooked_release_buffer(this: *mut c_void, frames_writte
         }
     }
 
-    if let Some((data_ptr, frames, ch)) = entry {
+    if let Some((data_ptr, captured_frames, ch)) = entry {
         let data = data_ptr as *mut u8;
-        if !is_silent && frames > 0 && !data.is_null() {
-            let len = frames as usize * ch;
+        // Hard safety bound: never read beyond what GetBuffer actually
+        // allocated. frames_written must be <= captured_frames; clamp anyway.
+        let frames = frames_written.min(captured_frames);
+        if !is_silent && frames > 0 && !data.is_null() && ch >= 2 {
+            let len = frames as usize * ch as usize;
             let slice = std::slice::from_raw_parts_mut(data as *mut f32, len);
             let _ = dsp_pool::current_settings();
             if ch == 2 {
                 dsp_pool::process_stereo(slice);
             } else {
-                dsp_pool::process_multichannel(slice, ch);
+                dsp_pool::process_multichannel(slice, ch as usize);
             }
             let calls = GETBUFFER_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
             GETBUFFER_FRAMES.fetch_add(frames as usize, Ordering::Relaxed);
