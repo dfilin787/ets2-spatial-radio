@@ -15,3 +15,7 @@ cabin-shared.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+
+[[bin]]
+name = "probe_test"
+path = "src/bin/probe_test.rs"

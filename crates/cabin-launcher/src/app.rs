@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const DLL_NAME: &str = "cabin_hook_game.dll";
+const PLAYER_DLL_NAME: &str = "CabinRadioDSP.dll";
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct Launcher {
@@ -28,6 +29,7 @@ pub struct Launcher {
 
     game_exe: Option<PathBuf>,
     dll_path: Option<PathBuf>,
+    player_dll_path: Option<PathBuf>,
     bus: Option<BusWriter>,
     status: Option<S>,
     status_detail: Option<String>,
@@ -54,6 +56,10 @@ impl Launcher {
             .ok()
             .and_then(|p| p.parent().map(|d| d.join(DLL_NAME)))
             .filter(|p| p.exists());
+        let player_dll_path = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join(PLAYER_DLL_NAME)))
+            .filter(|p| p.exists());
 
         let bus = BusWriter::create();
         let mut l = Launcher {
@@ -65,6 +71,7 @@ impl Launcher {
             game_ets2: true,
             game_exe,
             dll_path,
+            player_dll_path,
             bus,
             status: None,
             status_detail: None,
@@ -194,8 +201,8 @@ impl Launcher {
         let exe = def.exe_names[0];
         let label = def.label;
         self.player_busy[i] = true;
-        let Some(dll) = self.dll_path.clone() else {
-            self.player_status[i] = "DLL missing".into();
+        let Some(dll) = self.player_dll_path.clone() else {
+            self.player_status[i] = "DSP DLL missing (CabinRadioDSP.dll)".into();
             self.player_busy[i] = false;
             return;
         };
