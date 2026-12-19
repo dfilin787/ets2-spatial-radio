@@ -12,6 +12,7 @@ use std::sync::{Mutex, OnceLock};
 static STATE: OnceLock<Mutex<CabinDSPState>> = OnceLock::new();
 static READER: OnceLock<Mutex<Option<BusReader>>> = OnceLock::new();
 static LAST_GENERATION: AtomicU64 = AtomicU64::new(0);
+static BUS_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SAMPLE_RATE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(48000);
 static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
@@ -47,6 +48,12 @@ pub fn current_settings() -> CabinSettings {
     };
     if guard.is_none() {
         *guard = BusReader::open();
+        if !BUS_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            crate::wlog!(
+                "shared bus open: {}",
+                guard.is_some()
+            );
+        }
     }
     if let Some(r) = guard.as_ref() {
         if let Some(cfg) = r.read() {

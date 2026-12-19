@@ -21,6 +21,7 @@ pub const BUS_VERSION: u32 = 1;
 
 /// Serialisable config block written by the launcher.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
 pub struct CabinConfig {
     pub magic: u32,
     pub version: u32,

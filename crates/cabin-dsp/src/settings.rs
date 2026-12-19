@@ -47,6 +47,7 @@ impl Preset {
 /// All runtime-tweakable cabin DSP parameters.
 /// Mirror of the `CabinSettings` struct from `LiveCabinDSP.c`.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
 pub struct CabinSettings {
     /// Master effect intensity.
     pub amount: f32,
