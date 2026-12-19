@@ -27,7 +27,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-pub const BUILD_TAG: &str = "2026-12-20-classwide-1";
+pub const BUILD_TAG: &str = "2026-12-20-probe-render-1";
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static GETBUFFER_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -243,16 +243,52 @@ unsafe fn drive_chain(enumerator: *mut c_void) {
     }
     wlog!("auto-chain: probe client @ {client:p}");
 
-    // 4. Patch GetService on the probe client. IMPORTANT: we do NOT call
-    // Initialize on it — opening a second shared stream on the device while
-    // the player is playing forces the audio engine to reconfigure and can
-    // kill/recreate the player's stream (observed: decoder failures right
-    // after startup). The format now comes from the player's own Initialize
-    // (hooked), and the class-wide GetBuffer patch lands from the PLAYER's
-    // render client via hooked_get_service.
+    // 4. Class-wide client hooks + probe render client.
+    // A brief Initialize on the probe (10 ms buffer, SAME mix format as the
+    // device) does not reconfigure the audio engine — identical parameters —
+    // so the player's stream is untouched. It exists purely to obtain an
+    // IAudioRenderClient whose CLASS vtable we patch: after that, the
+    // player's existing render client is hooked too (all instances share the
+    // vtable), and the next ReleaseBuffer lands in our DSP.
     read_mix_format_channels(client);
     patch_audio_client_get_service(client);
-    wlog!("auto-chain: waiting for the player's own render client to land the vtable patch");
+
+    type InitializeFn = unsafe extern "system" fn(
+        *mut c_void, i32, u32, i64, i64, *mut c_void, *const c_void,
+    ) -> i32;
+    let vtbl = *(client as *mut *mut usize);
+    let init_fn: InitializeFn = std::mem::transmute(*vtbl.add(3));
+    type GetMixFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+    let get_mix: GetMixFn = std::mem::transmute(*vtbl.add(8));
+    let mut fmt: *mut c_void = std::ptr::null_mut();
+    if get_mix(client, &mut fmt) != 0 || fmt.is_null() {
+        wlog!("auto-chain: GetMixFormat failed");
+        return;
+    }
+    // 10 ms in 100-ns units = 100_000. Tiny, same format => no reconfigure.
+    let hr = init_fn(client, 0, 0, 100_000, 0, fmt, std::ptr::null());
+    crate::com::CoTaskMemFree(fmt);
+    if hr != 0 {
+        wlog!("auto-chain: probe Initialize(10ms) -> 0x{hr:08x}");
+        return;
+    }
+
+    type GetServiceFn = unsafe extern "system" fn(
+        *mut c_void,
+        *const windows_sys::core::GUID,
+        *mut *mut c_void,
+    ) -> i32;
+    let get_service: GetServiceFn = std::mem::transmute(*vtbl.add(14));
+    let mut render: *mut c_void = std::ptr::null_mut();
+    let hr = get_service(client, &IID_IAUDIORENDERCLIENT, &mut render);
+    if hr != 0 || render.is_null() {
+        wlog!("auto-chain: probe GetService(IAudioRenderClient) -> 0x{hr:08x}");
+        return;
+    }
+    // Landing the class-wide GetBuffer/ReleaseBuffer patch from our probe
+    // render client covers ALL clients — including the player's existing one.
+    patch_render_get_buffer(render);
+    wlog!("auto-chain: render vtable patched via probe; player's existing client is now hooked");
 }
 
 // ---------------------------------------------------------------------------
