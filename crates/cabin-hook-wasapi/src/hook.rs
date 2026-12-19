@@ -27,10 +27,15 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-pub const BUILD_TAG: &str = "2026-12-20-reprc-1";
+pub const BUILD_TAG: &str = "2026-12-20-releasebuffer-1";
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static GETBUFFER_CALLS: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_RELEASE_BUFFER: AtomicUsize = AtomicUsize::new(0);
+// Raw COM pointers are process-global addresses; store them as usize to keep
+// the static Send-safe. The Mutex guards the Vec itself.
+#[allow(clippy::type_complexity)]
+static PENDING: Mutex<Vec<(usize, usize, u32, usize)>> = Mutex::new(Vec::new());
 static GETBUFFER_FRAMES: AtomicUsize = AtomicUsize::new(0);
 static NEXT_LOG_AT: AtomicUsize = AtomicUsize::new(2048);
 static SEEN_VTABLES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -701,8 +706,27 @@ unsafe fn patch_render_get_buffer(render_client: *mut c_void) {
     slot.write(hooked_get_buffer as usize);
     windows_sys::Win32::System::Memory::VirtualProtect(page, 4096, old, &mut old);
     ORIGINAL_GET_BUFFER.store(orig, Ordering::Release);
+
+    // ReleaseBuffer (slot 4) — the moment the player has FINISHED writing its
+    // samples into the buffer. THAT is where the DSP must run. GetBuffer only
+    // captures the pointer/size for later.
+    let rslot = (vtable + 4 * 8) as *mut usize;
+    let mut rold = 0u32;
+    let rpage = ((rslot as usize) & !0xFFF) as *const c_void;
+    if windows_sys::Win32::System::Memory::VirtualProtect(
+        rpage, 4096,
+        windows_sys::Win32::System::Memory::PAGE_READWRITE,
+        &mut rold,
+    ) != 0
+    {
+        let rorig = rslot.read();
+        rslot.write(hooked_release_buffer as usize);
+        windows_sys::Win32::System::Memory::VirtualProtect(rpage, 4096, rold, &mut rold);
+        ORIGINAL_RELEASE_BUFFER.store(rorig, Ordering::Release);
+    }
+
     RENDER_VTABLE_PATCHED.store(vtable, Ordering::SeqCst);
-    wlog!("GetBuffer hooked class-wide; cabin DSP is LIVE on player audio");
+    wlog!("GetBuffer+ReleaseBuffer hooked; cabin DSP is LIVE on player audio");
 }
 
 unsafe extern "system" fn hooked_get_buffer(
@@ -714,57 +738,67 @@ unsafe extern "system" fn hooked_get_buffer(
     let f: unsafe extern "system" fn(*mut c_void, u32, *mut *mut u8) -> i32 =
         std::mem::transmute(orig);
     let hr = f(this, frames, data);
+    // CAPTURE ONLY: the buffer is EMPTY here; the player writes into it
+    // between GetBuffer and ReleaseBuffer. Actual DSP runs in ReleaseBuffer.
     if hr == 0 && !data.is_null() && !(*data).is_null() && frames > 0 {
         let ch = CHANNELS.load(Ordering::Relaxed).max(2);
-        let len = frames as usize * ch;
-        let slice = std::slice::from_raw_parts_mut(*data as *mut f32, len);
-        if ch == 2 {
-            dsp_pool::process_stereo(slice);
-        } else {
-            dsp_pool::process_multichannel(slice, ch);
+        if let Ok(mut pending) = PENDING.lock() {
+            // Replace stale entry for this client (each client has one buffer).
+            let key = this as usize;
+            pending.retain(|(t, _, _, _)| *t != key);
+            pending.push((key, *data as usize, frames, ch));
         }
-
-        // Audio-flow heartbeat: honest counter, log every 2048 calls.
         let calls = GETBUFFER_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
-        GETBUFFER_FRAMES.fetch_add(frames as usize, Ordering::Relaxed);
-        if calls >= NEXT_LOG_AT.load(Ordering::Relaxed) {
-            NEXT_LOG_AT.store(calls + 2048, Ordering::Relaxed);
-            let total_frames = GETBUFFER_FRAMES.load(Ordering::Relaxed);
-            wlog!("audio flowing: {calls} GetBuffer calls, {total_frames} frames processed");
+        let _ = calls;
+
+    }
+    hr
+}
+
+/// ReleaseBuffer: the player has written its samples — process them NOW.
+unsafe extern "system" fn hooked_release_buffer(this: *mut c_void, flags: u32) -> i32 {
+    let mut entry: Option<(usize, u32, usize)> = None;
+    let key = this as usize;
+    if let Ok(mut pending) = PENDING.lock() {
+        if let Some(pos) = pending.iter().position(|(t, _, _, _)| *t == key) {
+            let (_, d, frames, ch) = pending.remove(pos);
+            entry = Some((d, frames, ch));
         }
-        // First call per vtable = which client class actually renders.
-        let vt = unsafe { *(this as *mut *mut usize) } as usize;
-        let first_of_burst = calls == 1 || calls % 2048 == 1;
-        if first_of_burst {
-            let new = !SEEN_VTABLES
-                .lock()
-                .map(|mut s| {
-                    let new = !s.contains(&vt);
-                    if new {
-                        s.push(vt);
-                    }
-                    new
-                })
-                .unwrap_or(false);
-            if new {
-                wlog!("GetBuffer call from vtable {vt:#x}");
+    }
+    if let Some((data_ptr, frames, ch)) = entry {
+        let data = data_ptr as *mut u8;
+        if flags & 1 == 0 && frames > 0 && !data.is_null() {
+            // flags bit 0 = AUDCLNT_BUFFERFLAGS_SILENT — skip processing.
+            let len = frames as usize * ch;
+            let slice = std::slice::from_raw_parts_mut(data as *mut f32, len);
+            let _ = current_settings_hot();
+            if ch == 2 {
+                dsp_pool::process_stereo(slice);
+            } else {
+                dsp_pool::process_multichannel(slice, ch);
             }
-            // Dump raw first samples as f32 and as int32 views: identifies the
-            // actual buffer format (float32 PCM looks like +-0.03 values;
-            // int32-as-f32 looks like astronomical values ~1e9; int16 pairs
-            // look like small ints).
-            unsafe {
-                let f0 = (*data).cast::<f32>().read();
-                let f1 = (*data).cast::<f32>().add(1).read();
-                let i0 = (*data).cast::<i32>().read();
-                let m0 = (*data).cast::<u32>().read();
-                wlog!(
-                    "sample dump: f32=[{f0:.6}, {f1:.6}] i32-as-int={i0} raw=0x{m0:08x}"
-                );
+            let calls = GETBUFFER_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+            GETBUFFER_FRAMES.fetch_add(frames as usize, Ordering::Relaxed);
+            if calls == 1 || calls >= NEXT_LOG_AT.load(Ordering::Relaxed) {
+                NEXT_LOG_AT.store(calls + 2048, Ordering::Relaxed);
+                let total = GETBUFFER_FRAMES.load(Ordering::Relaxed);
+                let f0 = slice[0];
+                let f1 = slice[1.min(slice.len() - 1)];
+                wlog!("audio flowing (ReleaseBuffer DSP): {calls} blocks, {total} frames; sample [{f0:.4},{f1:.4}]");
             }
         }
     }
-    hr
+    let orig = ORIGINAL_RELEASE_BUFFER.load(Ordering::Acquire);
+    if orig == 0 {
+        return 0; // unhooked passthrough
+    }
+    let f: unsafe extern "system" fn(*mut c_void, u32) -> i32 = std::mem::transmute(orig);
+    f(this, flags)
+}
+
+#[inline]
+fn current_settings_hot() -> cabin_dsp::CabinSettings {
+    dsp_pool::current_settings()
 }
 
 /// Capture the player's actual render format (sample rate!) at Initialize time.
