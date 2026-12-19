@@ -52,11 +52,15 @@ pub fn current_settings() -> CabinSettings {
         if let Some(cfg) = r.read() {
             if cfg.generation as u64 != LAST_GENERATION.load(Ordering::Relaxed) {
                 LAST_GENERATION.store(cfg.generation as u64, Ordering::Relaxed);
-                let mut st = match state().lock() {
-                    Ok(s) => s,
-                    Err(_) => return cfg.settings,
-                };
-                st.set_crossfeed(cfg.settings.crossfeed);
+                let rate = SAMPLE_RATE.load(std::sync::atomic::Ordering::Relaxed);
+                let targets = cabin_dsp::spatial::compute_spatial_targets_fs(
+                    &cfg.settings, 0.0, 0.0, 0.0, 0.0, rate,
+                );
+                if let Ok(mut st) = state().lock() {
+                    st.set_sample_rate(rate);
+                    st.set_crossfeed(cfg.settings.crossfeed);
+                    st.set_target(targets);
+                }
             }
             return cfg.settings;
         }
@@ -75,9 +79,8 @@ pub fn process_multichannel(data: &mut [f32], channels: usize) {
         return;
     }
     let frames = data.len() / channels;
+    let _ = current_settings(); // refresh targets if settings changed
     if let Ok(mut st) = state().lock() {
-        let s = current_settings();
-        st.set_crossfeed(s.crossfeed);
         let mut tmp = [0.0f32; 2];
         for i in 0..frames {
             let base = i * channels;
@@ -95,12 +98,10 @@ pub fn process(data: &mut [f32]) {
     if !ENABLED.load(Ordering::Relaxed) {
         return;
     }
-    let s = current_settings();
+    // current_settings() recomputes targets on generation change; the return
+    // value is only needed to keep the bus reader hot.
+    let _s = current_settings();
     if let Ok(mut st) = state().lock() {
-        // Keep DSP tuned to the current rate.
-        let rate = sample_rate();
-        st.set_sample_rate(rate);
-        st.set_crossfeed(s.crossfeed);
         st.process_stereo(data);
     }
 }

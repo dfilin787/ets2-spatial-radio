@@ -27,7 +27,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-pub const BUILD_TAG: &str = "2024-12-20-rate-aware-1";
+pub const BUILD_TAG: &str = "2024-12-20-live-settings-1";
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static CHANNELS: AtomicUsize = AtomicUsize::new(2);
