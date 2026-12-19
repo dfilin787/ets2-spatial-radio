@@ -27,9 +27,12 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-pub const BUILD_TAG: &str = "2024-12-20-live-settings-1";
+pub const BUILD_TAG: &str = "2026-12-20-live-settings-1";
 
 static STARTED: AtomicBool = AtomicBool::new(false);
+static GETBUFFER_CALLS: AtomicUsize = AtomicUsize::new(0);
+static GETBUFFER_FRAMES: AtomicUsize = AtomicUsize::new(0);
+static NEXT_LOG_AT: AtomicUsize = AtomicUsize::new(0);
 static CHANNELS: AtomicUsize = AtomicUsize::new(2);
 static ORIGINAL_COCREATE: AtomicUsize = AtomicUsize::new(0);
 static SAMPLE_RATE: AtomicUsize = AtomicUsize::new(48000);
@@ -632,6 +635,16 @@ unsafe extern "system" fn hooked_get_buffer(
             dsp_pool::process_stereo(slice);
         } else {
             dsp_pool::process_multichannel(slice, ch);
+        }
+
+        // Audio-flow heartbeat: log every 4096 calls so we can SEE the hook
+        // is actually in the render path.
+        let calls = GETBUFFER_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        GETBUFFER_FRAMES.fetch_add(frames as usize, Ordering::Relaxed);
+        if calls >= NEXT_LOG_AT.load(Ordering::Relaxed) {
+            NEXT_LOG_AT.store(calls + 4096, Ordering::Relaxed);
+            let total_frames = GETBUFFER_FRAMES.load(Ordering::Relaxed);
+            wlog!("audio flowing: {calls} GetBuffer calls, {total_frames} frames processed");
         }
     }
     hr
