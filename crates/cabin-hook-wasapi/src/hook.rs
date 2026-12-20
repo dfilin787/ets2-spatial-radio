@@ -27,7 +27,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-pub const BUILD_TAG: &str = "2026-12-21-tuple-field-fix";
+pub const BUILD_TAG: &str = "2026-12-21-settings-poller-1";
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static GETBUFFER_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -100,6 +100,14 @@ unsafe fn worker() {
     install_cocreate_iat_hook();
     wlog!("CoCreateInstance IAT hooks installed; waiting for player COM activity");
 
+    // Settings poller: the audio thread never reads the bus (deadlock rule),
+    // so a background thread periodically pulls launcher settings and retunes
+    // the DSP via try_lock (never blocks the render thread).
+    std::thread::Builder::new()
+        .name("cabin-settings".into())
+        .spawn(|| unsafe { settings_poller() })
+        .ok();
+
     // AUTO-CHAIN: if the player already cached its device (common), the
     // hooked GetDefaultAudioEndpoint will never fire on its own. Drive the
     // chain ourselves once the hooks are in place: patch the enumerator the
@@ -117,6 +125,17 @@ unsafe fn worker() {
         windows_sys::Win32::System::Threading::Sleep(500);
     }
     wlog!("player never created an enumerator we could attach to");
+}
+
+/// Background settings refresh — the launcher writes the shared bus; we read
+/// it here (never on the audio thread) and retune the DSP with try_lock.
+unsafe fn settings_poller() {
+    use windows_sys::Win32::System::Threading::Sleep;
+    loop {
+        // current_settings() refreshes targets on generation change (try_lock).
+        let _ = crate::dsp_pool::current_settings();
+        Sleep(200);
+    }
 }
 
 /// Original GetDefaultAudioEndpoint (stored when we patch the enumerator).
