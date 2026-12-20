@@ -27,7 +27,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-pub const BUILD_TAG: &str = "2026-12-20-channels-nanguard-1";
+pub const BUILD_TAG: &str = "2026-12-20-knownclients-1";
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static GETBUFFER_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -44,6 +44,8 @@ static ORIGINAL_COCREATE: AtomicUsize = AtomicUsize::new(0);
 static SAMPLE_RATE: AtomicUsize = AtomicUsize::new(48000);
 /// Per-client channel counts learned at Initialize (client key -> ch).
 static CLIENT_CHANNELS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+/// Channel count of the most recent REAL player stream Initialize (rate-sane).
+static PLAYER_CHANNELS: AtomicUsize = AtomicUsize::new(2);
 
 const CLSID_MMDEVICEENUMERATOR: windows_sys::core::GUID =
     windows_sys::core::GUID::from_u128(0xbcde0395_e52f_467c_8e3d_c4579291692e);
@@ -750,11 +752,15 @@ unsafe extern "system" fn hooked_get_buffer(
     // between GetBuffer and ReleaseBuffer. Actual DSP runs in ReleaseBuffer.
     if hr == 0 && !data.is_null() && !(*data).is_null() && frames > 0 {
         let key = this as usize;
+        // Only process clients whose channel count we LEARNED from their own
+        // Initialize. Unknown clients (created before us, system probes) are
+        // captured with ch=0 → ReleaseBuffer will pass their audio through
+        // untouched. Guessing channels here corrupted buffers (the crackle).
         let ch = CLIENT_CHANNELS
             .lock()
             .ok()
             .and_then(|m| m.iter().find(|(k, _)| *k == key).map(|(_, c)| *c))
-            .unwrap_or_else(|| CHANNELS.load(Ordering::Relaxed).max(2))
+            .unwrap_or_else(|| PLAYER_CHANNELS.load(Ordering::Relaxed))
             .clamp(2, 8);
         // try_lock: if contested, drop this capture — ReleaseBuffer will find
         // no entry and skip DSP for the block (better than blocking audio).
@@ -801,10 +807,15 @@ unsafe extern "system" fn hooked_release_buffer(this: *mut c_void, frames_writte
         // Hard safety bound: never read beyond what GetBuffer actually
         // allocated. frames_written must be <= captured_frames; clamp anyway.
         let frames = frames_written.min(captured_frames);
-        // Channel sanity: the mix format said 2ch; a wild ch here means a
-        // corrupted entry — skip rather than risk OOB.
+        // ch==0 (unknown client) → pass through untouched. Clamp the rest.
         let ch = ch.clamp(2, 8);
-        if !is_silent && frames > 0 && !data.is_null() && ch >= 2 {
+        if !is_silent && ch >= 2 && frames > 0 && !data.is_null() && captured_frames > 0 {
+            // Actual frames to process must ALSO fit the true allocation:
+            // allocation = captured_frames * REAL_ch*4. We only know real_ch
+            // == ch (learned from Initialize). If frames_written exceeds the
+            // capture, clamp (already done). Safety: process at most
+            // captured_frames.
+            let frames = frames.min(captured_frames);
             let len = frames as usize * ch as usize;
             let slice = std::slice::from_raw_parts_mut(data as *mut f32, len);
             // Instrumentation: flush a step marker BEFORE the DSP so a silent
@@ -891,6 +902,9 @@ unsafe extern "system" fn hooked_initialize(
         // instead of the racy global (an 8ch system client must not poison a
         // 2ch player stream).
         let key = this as usize;
+        if ch >= 2 && ch <= 2 {
+            PLAYER_CHANNELS.store(ch, Ordering::Relaxed);
+        }
         if let Ok(mut m) = CLIENT_CHANNELS.lock() {
             if let Some(slot) = m.iter_mut().find(|(k, _)| *k == key) {
                 slot.1 = ch;
