@@ -295,6 +295,27 @@ impl CabinDSPState {
         let out_l = dry * in_l + wet * ear_l;
         let out_r = dry * in_r + wet * ear_r;
 
+        // Output soft limiter — parity with the original chain's FMOD
+        // compressor stage (configure_compressor). The 4.1 summation can
+        // exceed ±1.0 on transient peaks; in FMOD the compressor tamed it,
+        // in raw WASAPI it hard-clips into square-wave "petards". tanh-style
+        // soft knee: linear below ±0.8, smoothly saturating by ±1.2.
+        const KNEE: f32 = 0.8;
+        const CEIL: f32 = 1.2;
+        let soft = |x: f32| -> f32 {
+            let a = x.abs();
+            if a <= KNEE {
+                x
+            } else {
+                let sign = x.signum();
+                let over = a - KNEE;
+                let shaped = KNEE + (CEIL - KNEE) * (over / (over + (CEIL - KNEE)));
+                sign * shaped.min(CEIL)
+            }
+        };
+        let out_l = soft(out_l);
+        let out_r = soft(out_r);
+
         self.write_pos = (wp + 1) & CABIN_DELAY_MASK;
         (out_l, out_r)
     }
