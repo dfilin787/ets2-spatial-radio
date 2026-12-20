@@ -60,23 +60,57 @@ pub fn current_settings() -> CabinSettings {
         if let Some(cfg) = r.read() {
             if cfg.generation as u64 != LAST_GENERATION.load(Ordering::Relaxed) {
                 LAST_GENERATION.store(cfg.generation as u64, Ordering::Relaxed);
-                let rate = SAMPLE_RATE.load(std::sync::atomic::Ordering::Relaxed);
-                let targets = cabin_dsp::spatial::compute_spatial_targets_fs(
-                    &cfg.settings, 0.0, 0.0, 0.0, 0.0, rate,
-                );
-                // try_lock only: if the audio thread holds state(), SKIP the
-                // update now — the next generation bump will retry. Blocking
-                // here deadlocks the render thread.
-                if let Ok(mut st) = state().try_lock() {
-                    st.set_sample_rate(rate);
-                    st.set_crossfeed(cfg.settings.crossfeed);
-                    st.set_target(targets);
+
+                // Skip no-op retunes: a slider drag fires dozens of
+                // generations with identical payloads; retuning per drag
+                // event clicks. Compare a compact fingerprint.
+                let fp = fingerprint(&cfg.settings);
+                let changed = {
+                    let mut last = match LAST_APPLIED.lock() {
+                        Ok(l) => l,
+                        Err(_) => return cfg.settings,
+                    };
+                    let differs = !matches!(&*last, Some((g, f)) if *g == fp.0 && *f == fp.1);
+                    if differs {
+                        *last = Some(fp);
+                    }
+                    differs
+                };
+
+                if changed {
+                    let rate = SAMPLE_RATE.load(std::sync::atomic::Ordering::Relaxed);
+                    let targets = cabin_dsp::spatial::compute_spatial_targets_fs(
+                        &cfg.settings, 0.0, 0.0, 0.0, 0.0, rate,
+                    );
+                    // try_lock only: if the audio thread holds state(), SKIP
+                    // the update — the next poll will retry. Blocking here
+                    // deadlocks the render thread.
+                    if let Ok(mut st) = state().try_lock() {
+                        st.set_sample_rate(rate);
+                        st.set_crossfeed(cfg.settings.crossfeed);
+                        st.set_target(targets);
+                    }
                 }
             }
             return cfg.settings;
         }
     }
     CabinSettings::default()
+}
+
+/// Compact settings fingerprint for the poller's no-op filter.
+fn fingerprint(s: &CabinSettings) -> (u32, [u8; 64]) {
+    let mut buf = [0u8; 64];
+    let vals = [
+        s.amount, s.rear_level, s.position, s.low_gain, s.mid_gain,
+        s.high_gain, s.front_gain, s.rear_gain, s.sub_gain,
+        s.reflection_gain, s.crossfeed, s.compressor_threshold,
+        s.compressor_ratio,
+    ];
+    for (i, v) in vals.iter().take(16).enumerate() {
+        buf[i * 4..i * 4 + 4].copy_from_slice(&v.to_bits().to_le_bytes());
+    }
+    (vals.iter().fold(0u32, |a, v| a.wrapping_add(v.to_bits())), buf)
 }
 
 /// Feed one interleaved stereo block through the DSP.
@@ -157,6 +191,9 @@ pub fn process(data: &mut [f32]) {
 /// One-shot log latch so poisoned input isn't spammed per-block.
 pub static POISON_LOG: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
+
+/// Last applied settings (bit-compare) so the poller skips no-op retunes.
+static LAST_APPLIED: Mutex<Option<(u32, [u8; 64])>> = Mutex::new(None);
 
 pub fn disable() {
     ENABLED.store(false, Ordering::Relaxed);

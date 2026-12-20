@@ -52,6 +52,7 @@ pub struct CabinDSPState {
     current: SpatialTargets,
     target: SpatialTargets,
     crossfeed: f32,
+    crossfeed_target: f32,
     initialized: bool,
 
     // Sample-rate adaptation.
@@ -136,6 +137,7 @@ impl CabinDSPState {
             current: SpatialTargets::ZERO,
             target: SpatialTargets::ZERO,
             crossfeed: 0.0,
+            crossfeed_target: 0.0,
             initialized: false,
 
             sample_rate: 48000,
@@ -156,9 +158,11 @@ impl CabinDSPState {
         self.target = target;
     }
 
-    /// Set the crossfeed amount (from `CabinSettings::crossfeed`).
+    /// Set the TARGET crossfeed amount (from `CabinSettings::crossfeed`).
+    /// The per-frame loop slides `crossfeed` toward it — an instant jump here
+    /// would be an audible click on every slider drag event.
     pub fn set_crossfeed(&mut self, crossfeed: f32) {
-        self.crossfeed = crossfeed;
+        self.crossfeed_target = crossfeed.clamp(0.0, 1.0);
     }
 
     /// Enable/disable and reset filter state cleanly (e.g. when re-attaching).
@@ -207,6 +211,8 @@ impl CabinDSPState {
         self.current.dry_blend += SMOOTH * (tgt.dry_blend - self.current.dry_blend);
 
         let wp = self.write_pos;
+        // Slide crossfeed toward its target (click-free slider moves).
+        self.crossfeed += SMOOTH * (self.crossfeed_target - self.crossfeed);
         let cross = self.crossfeed;
         let (rear_alpha, split_alpha, sub_alpha, refl_alpha) =
             (self.rear_alpha, self.split_alpha, self.sub_alpha, self.refl_alpha);
