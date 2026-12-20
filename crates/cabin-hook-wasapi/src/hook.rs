@@ -27,7 +27,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-pub const BUILD_TAG: &str = "2026-12-20-device-geometry-2-real";
+pub const BUILD_TAG: &str = "2026-12-20-geom3-diag";
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static GETBUFFER_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -828,8 +828,11 @@ unsafe extern "system" fn hooked_release_buffer(this: *mut c_void, frames_writte
                 let total = GETBUFFER_FRAMES.load(Ordering::Relaxed);
                 let pre0 = slice[0];
                 let pre1 = slice[1.min(slice.len() - 1)];
-                wlog!("rb#{calls}: client={:#x} frames={frames} ch={ch} pre=[{pre0:.4},{pre1:.4}] total={total}",
-                      this as usize);
+                wlog!(
+                    "rb#{calls}: client={:#x} frames={frames} ch={ch} devmix={} pre=[{pre0:.4},{pre1:.4}] total={total}",
+                    this as usize,
+                    DEVICE_MIX_CHANNELS.load(Ordering::Relaxed)
+                );
             }
             let process_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if ch == 2 {
