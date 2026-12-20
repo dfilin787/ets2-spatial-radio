@@ -27,8 +27,9 @@ fn reader() -> &'static Mutex<Option<BusReader>> {
 /// Report the player's render rate (called from the Initialize hook).
 pub fn set_sample_rate(rate: usize) {
     SAMPLE_RATE.store(rate, std::sync::atomic::Ordering::Relaxed);
-    // Retune DSP + targets immediately.
-    if let Ok(mut st) = state().lock() {
+    // Retune DSP + targets: try_lock — the audio thread owns state() during
+    // render; blocking here froze the player.
+    if let Ok(mut st) = state().try_lock() {
         st.set_sample_rate(rate);
         let s = CabinSettings::default();
         let t = cabin_dsp::spatial::compute_spatial_targets_fs(&s, 0.0, 0.0, 0.0, 0.0, rate);

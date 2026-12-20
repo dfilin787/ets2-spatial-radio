@@ -27,7 +27,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-pub const BUILD_TAG: &str = "2026-12-20-knownclients-1";
+pub const BUILD_TAG: &str = "2026-12-20-nonblocking-1";
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static GETBUFFER_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -757,7 +757,7 @@ unsafe extern "system" fn hooked_get_buffer(
         // captured with ch=0 → ReleaseBuffer will pass their audio through
         // untouched. Guessing channels here corrupted buffers (the crackle).
         let ch = CLIENT_CHANNELS
-            .lock()
+            .try_lock()
             .ok()
             .and_then(|m| m.iter().find(|(k, _)| *k == key).map(|(_, c)| *c))
             .unwrap_or_else(|| PLAYER_CHANNELS.load(Ordering::Relaxed))
@@ -790,7 +790,8 @@ unsafe extern "system" fn hooked_release_buffer(this: *mut c_void, frames_writte
     // have different sizes — pairing across clients corrupts the heap.
     let entry: Option<(usize, u32, usize)> = {
         let key = this as usize;
-        match PENDING.lock() {
+        // try_lock only: blocking the render thread froze the player once.
+        match PENDING.try_lock() {
             Ok(mut pending) => pending
                 .iter()
                 .position(|(t, _, _, _)| *t == key)
