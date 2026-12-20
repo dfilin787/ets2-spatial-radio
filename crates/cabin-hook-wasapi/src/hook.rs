@@ -27,7 +27,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-pub const BUILD_TAG: &str = "2026-12-20-rb-instrumented-1";
+pub const BUILD_TAG: &str = "2026-12-20-channels-nanguard-1";
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static GETBUFFER_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -42,6 +42,8 @@ static SEEN_VTABLES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static CHANNELS: AtomicUsize = AtomicUsize::new(2);
 static ORIGINAL_COCREATE: AtomicUsize = AtomicUsize::new(0);
 static SAMPLE_RATE: AtomicUsize = AtomicUsize::new(48000);
+/// Per-client channel counts learned at Initialize (client key -> ch).
+static CLIENT_CHANNELS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 const CLSID_MMDEVICEENUMERATOR: windows_sys::core::GUID =
     windows_sys::core::GUID::from_u128(0xbcde0395_e52f_467c_8e3d_c4579291692e);
@@ -747,7 +749,13 @@ unsafe extern "system" fn hooked_get_buffer(
     // CAPTURE ONLY: the buffer is EMPTY here; the player writes into it
     // between GetBuffer and ReleaseBuffer. Actual DSP runs in ReleaseBuffer.
     if hr == 0 && !data.is_null() && !(*data).is_null() && frames > 0 {
-        let ch = CHANNELS.load(Ordering::Relaxed).max(2) as usize;
+        let key = this as usize;
+        let ch = CLIENT_CHANNELS
+            .lock()
+            .ok()
+            .and_then(|m| m.iter().find(|(k, _)| *k == key).map(|(_, c)| *c))
+            .unwrap_or_else(|| CHANNELS.load(Ordering::Relaxed).max(2))
+            .clamp(2, 8);
         // try_lock: if contested, drop this capture — ReleaseBuffer will find
         // no entry and skip DSP for the block (better than blocking audio).
         if let Ok(mut pending) = PENDING.try_lock() {
@@ -821,10 +829,24 @@ unsafe extern "system" fn hooked_release_buffer(this: *mut c_void, frames_writte
             }));
             if process_result.is_err() {
                 wlog!("rb#{calls}: DSP PANIC — block passed through");
-            } else if want_log {
-                let f0 = slice[0];
-                let f1 = slice[1.min(slice.len() - 1)];
-                wlog!("rb#{calls}: post-DSP [{f0:.4},{f1:.4}]");
+            } else {
+                // NaN/Inf guard: a single bad sample can kill the device
+                // stream downstream. Sanitize in place.
+                let mut fixed = 0usize;
+                for s in slice.iter_mut() {
+                    if !s.is_finite() {
+                        *s = 0.0;
+                        fixed += 1;
+                    }
+                }
+                if fixed > 0 && want_log {
+                    wlog!("rb#{calls}: sanitized {fixed} non-finite samples");
+                }
+                if want_log {
+                    let f0 = slice[0];
+                    let f1 = slice[1.min(slice.len() - 1)];
+                    wlog!("rb#{calls}: post-DSP [{f0:.4},{f1:.4}]");
+                }
             }
         }
     }
@@ -865,7 +887,20 @@ unsafe extern "system" fn hooked_initialize(
             crate::dsp_pool::set_sample_rate(rate as usize);
             wlog!("player render format: {ch} ch @ {rate} Hz (DSP retuned)");
         }
-        CHANNELS.store(ch.max(2), Ordering::Relaxed);
+        // Remember THIS client's channel count; GetBuffer capture will use it
+        // instead of the racy global (an 8ch system client must not poison a
+        // 2ch player stream).
+        let key = this as usize;
+        if let Ok(mut m) = CLIENT_CHANNELS.lock() {
+            if let Some(slot) = m.iter_mut().find(|(k, _)| *k == key) {
+                slot.1 = ch;
+            } else {
+                m.push((key, ch));
+                if m.len() > 32 {
+                    m.remove(0);
+                }
+            }
+        }
     }
     hr
 }
