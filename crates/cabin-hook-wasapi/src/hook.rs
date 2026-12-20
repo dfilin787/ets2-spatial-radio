@@ -27,7 +27,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-pub const BUILD_TAG: &str = "2026-12-21-push-diag-1";
+pub const BUILD_TAG: &str = "2026-12-21-tuple-field-fix";
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static GETBUFFER_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -810,8 +810,9 @@ unsafe extern "system" fn hooked_release_buffer(this: *mut c_void, frames_writte
                 .iter()
                 .position(|(t, _, _, _)| *t == key)
                 .map(|pos| {
-                    let (_, d, gch, _) = pending.remove(pos);
-                    (d, frames_written, gch as usize)
+                    // Tuple is (key, ptr, frames, ch): channels live in slot 4.
+                    let (_, d, _, captured_ch) = pending.remove(pos);
+                    (d, frames_written, captured_ch)
                 }),
             Err(_) => None,
         }
