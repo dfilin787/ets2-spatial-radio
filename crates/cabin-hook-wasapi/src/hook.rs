@@ -904,24 +904,6 @@ unsafe extern "system" fn hooked_initialize(
         let rate = *(format as *const u32).add(1);
         wlog!("client Initialize: {ch} ch @ {rate} Hz (informational)");
     }
-        // Remember THIS client's channel count; GetBuffer capture will use it
-        // instead of the racy global (an 8ch system client must not poison a
-        // 2ch player stream).
-        let key = this as usize;
-        if ch >= 2 && ch <= 2 {
-            PLAYER_CHANNELS.store(ch, Ordering::Relaxed);
-        }
-        if let Ok(mut m) = CLIENT_CHANNELS.lock() {
-            if let Some(slot) = m.iter_mut().find(|(k, _)| *k == key) {
-                slot.1 = ch;
-            } else {
-                m.push((key, ch));
-                if m.len() > 32 {
-                    m.remove(0);
-                }
-            }
-        }
-    }
     hr
 }
 
