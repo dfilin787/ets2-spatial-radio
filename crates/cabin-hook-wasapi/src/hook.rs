@@ -27,11 +27,12 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-pub const BUILD_TAG: &str = "2026-12-20-devmix-once-1";
+pub const BUILD_TAG: &str = "2026-12-21-push-diag-1";
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static GETBUFFER_CALLS: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_RELEASE_BUFFER: AtomicUsize = AtomicUsize::new(0);
+static GB_CALLS: AtomicUsize = AtomicUsize::new(0);
 // Raw COM pointers are process-global addresses; store them as usize to keep
 // the static Send-safe. The Mutex guards the Vec itself.
 #[allow(clippy::type_complexity)]
@@ -764,12 +765,23 @@ unsafe extern "system" fn hooked_get_buffer(
         // formats describe the source stream, not the buffer. Trusting them
         // built 8ch slices over 2ch buffers (the crackle). Use device mix.
         let ch = DEVICE_MIX_CHANNELS.load(Ordering::Relaxed).clamp(2, 8);
+        let key = this as usize;
+        // Push-time diagnostic for the first blocks: proves exactly what value
+        // enters PENDING and for which client — pairs with the rb# log.
+        GB_CALLS.fetch_add(1, Ordering::Relaxed);
+        let gb_n = GB_CALLS.load(Ordering::Relaxed);
+        if gb_n <= 5 || gb_n % 2048 == 0 {
+            wlog!(
+                "gb#{gb_n}: client={:#x} frames={frames} pushed_ch={ch} devmix_now={}",
+                key,
+                DEVICE_MIX_CHANNELS.load(Ordering::Relaxed)
+            );
+        }
         // try_lock: if contested, drop this capture — ReleaseBuffer will find
         // no entry and skip DSP for the block (better than blocking audio).
         if let Ok(mut pending) = PENDING.try_lock() {
             // Queue per client: a player can pipeline multiple GetBuffer calls
             // before the matching ReleaseBuffer. FIFO keeps pairs aligned.
-            let key = this as usize;
             pending.push((key, *data as usize, frames, ch));
             if pending.len() > 64 {
                 pending.remove(0); // safety cap
