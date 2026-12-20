@@ -27,7 +27,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-pub const BUILD_TAG: &str = "2026-12-20-geom3-diag";
+pub const BUILD_TAG: &str = "2026-12-20-devmix-once-1";
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static GETBUFFER_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -621,9 +621,12 @@ unsafe extern "system" fn hooked_activate(
         let cvt = *( (*out) as *mut *mut usize) as usize;
         wlog!("IAudioClient activated @ {:p} (vtable {cvt:#x})", *out);
         patch_audio_client_get_service(*out);
-        // Read the mix format for channel count if we can (no Initialize! just
-        // GetMixFormat, which is allowed pre-Initialize).
-        read_mix_format_channels(*out);
+        // NOTE: do NOT read_mix_format_channels here. For clients initialized
+        // with AUTOCONVERT + an explicit format, GetMixFormat can return the
+        // REQUESTED format (8ch) instead of the device mix — that poisoned
+        // DEVICE_MIX_CHANNELS (8) between captures and produced 8-wide slices
+        // over 2-wide buffers. The device mix is read exactly once, on our own
+        // probe client in drive_chain.
     }
     hr
 }
@@ -894,13 +897,13 @@ unsafe extern "system" fn hooked_initialize(
     ) -> i32 = std::mem::transmute(orig);
     let hr = f(this, share_mode, flags, buffer_duration, periodicity, format, session_guid);
     if hr == 0 && !format.is_null() {
-        // WAVEFORMATEX: [0]=wFormatTag [1]=nChannels [2]=nSamplesPerSec(u32)
+        // Informational only: the DSP geometry is pinned to the device mix
+        // (read in drive_chain). A client's requested format says nothing
+        // about the GetBuffer buffer layout in shared mode.
         let ch = *(format as *const u16).add(1) as usize;
         let rate = *(format as *const u32).add(1);
-        if rate >= 8000 && rate <= 768_000 {
-            crate::dsp_pool::set_sample_rate(rate as usize);
-            wlog!("player render format: {ch} ch @ {rate} Hz (DSP retuned)");
-        }
+        wlog!("client Initialize: {ch} ch @ {rate} Hz (informational)");
+    }
         // Remember THIS client's channel count; GetBuffer capture will use it
         // instead of the racy global (an 8ch system client must not poison a
         // 2ch player stream).
