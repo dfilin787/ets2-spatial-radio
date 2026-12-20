@@ -90,6 +90,11 @@ pub fn process_multichannel(data: &mut [f32], channels: usize) {
         return;
     }
     let frames = data.len() / channels;
+    for s in data.iter_mut() {
+        if !s.is_finite() {
+            *s = 0.0;
+        }
+    }
     if let Ok(mut st) = state().lock() {
         let mut tmp = [0.0f32; 2];
         for i in 0..frames {
@@ -109,14 +114,49 @@ pub fn process_multichannel(data: &mut [f32], channels: usize) {
 /// take state().lock() (generation change), and process_stereo() takes it
 /// again below. One lock acquisition per call site, in a fixed order:
 /// settings first (without touching state), then state.
+///
+/// INPUT SANITIZATION: the recursive one-pole filters have infinite impulse
+/// response — a single NaN/Inf sample poisons rear_lp/spk_lp/sub_lp states
+/// forever, and every later block outputs noise (the crackle). Zero any
+/// non-finite input, and reset the whole filter state if it went NaN anyway.
 pub fn process(data: &mut [f32]) {
     if !ENABLED.load(Ordering::Relaxed) {
         return;
     }
+    let mut bad = 0usize;
+    for s in data.iter_mut() {
+        if !s.is_finite() {
+            *s = 0.0;
+            bad += 1;
+        }
+    }
     if let Ok(mut st) = state().lock() {
+        if bad > 0 {
+            // Poisoned input can leave the recursive filters NaN even after
+            // we zero this block — reset state to recover cleanly.
+            st.reset();
+            if POISON_LOG.swap(false, Ordering::Relaxed) {
+                crate::wlog!("dsp: {} non-finite input samples; filter state reset", bad);
+            }
+            return; // skip this block; next one starts clean
+        }
         st.process_stereo(data);
+        // Post-check: if the state somehow went NaN, reset and zero output.
+        if st.has_nan() {
+            st.reset();
+            for s in data.iter_mut() {
+                *s = 0.0;
+            }
+            if POISON_LOG.swap(false, Ordering::Relaxed) {
+                crate::wlog!("dsp: state went NaN — reset, block silenced");
+            }
+        }
     }
 }
+
+/// One-shot log latch so poisoned input isn't spammed per-block.
+pub static POISON_LOG: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
 
 pub fn disable() {
     ENABLED.store(false, Ordering::Relaxed);

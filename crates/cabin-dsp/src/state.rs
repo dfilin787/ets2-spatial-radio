@@ -171,6 +171,18 @@ impl CabinDSPState {
         self.write_pos
     }
 
+    /// True when any recursive filter state went non-finite (poisoned by a
+    /// NaN input sample). The caller should reset().
+    pub fn has_nan(&self) -> bool {
+        !(self.rear_lp_l.is_finite()
+            && self.rear_lp_r.is_finite()
+            && self.sub_lp1.is_finite()
+            && self.sub_lp2.is_finite()
+            && self.refl_lp_l.is_finite()
+            && self.refl_lp_r.is_finite()
+            && self.spk_lp.iter().all(|s| s.is_finite()))
+    }
+
     /// Process one stereo frame; returns the modified (L, R).
     #[inline]
     fn process_frame(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
