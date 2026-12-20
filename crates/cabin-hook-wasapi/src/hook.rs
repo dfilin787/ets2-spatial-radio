@@ -27,7 +27,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-pub const BUILD_TAG: &str = "2026-12-20-device-geometry-1";
+pub const BUILD_TAG: &str = "2026-12-20-device-geometry-2-real";
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static GETBUFFER_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -756,17 +756,11 @@ unsafe extern "system" fn hooked_get_buffer(
     // CAPTURE ONLY: the buffer is EMPTY here; the player writes into it
     // between GetBuffer and ReleaseBuffer. Actual DSP runs in ReleaseBuffer.
     if hr == 0 && !data.is_null() && !(*data).is_null() && frames > 0 {
-        let key = this as usize;
-        // Only process clients whose channel count we LEARNED from their own
-        // Initialize. Unknown clients (created before us, system probes) are
-        // captured with ch=0 → ReleaseBuffer will pass their audio through
-        // untouched. Guessing channels here corrupted buffers (the crackle).
-        let ch = CLIENT_CHANNELS
-            .try_lock()
-            .ok()
-            .and_then(|m| m.iter().find(|(k, _)| *k == key).map(|(_, c)| *c))
-            .unwrap_or_else(|| PLAYER_CHANNELS.load(Ordering::Relaxed))
-            .clamp(2, 8);
+        // WASAPI SHARED MODE GEOMETRY RULE: every GetBuffer buffer is in the
+        // DEVICE MIX format — the engine converts. Per-client Initialize
+        // formats describe the source stream, not the buffer. Trusting them
+        // built 8ch slices over 2ch buffers (the crackle). Use device mix.
+        let ch = DEVICE_MIX_CHANNELS.load(Ordering::Relaxed).clamp(2, 8);
         // try_lock: if contested, drop this capture — ReleaseBuffer will find
         // no entry and skip DSP for the block (better than blocking audio).
         if let Ok(mut pending) = PENDING.try_lock() {
