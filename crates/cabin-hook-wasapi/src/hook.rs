@@ -27,7 +27,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-pub const BUILD_TAG: &str = "2026-12-20-probe-render-1";
+pub const BUILD_TAG: &str = "2026-12-20-rb-instrumented-1";
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static GETBUFFER_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -799,6 +799,19 @@ unsafe extern "system" fn hooked_release_buffer(this: *mut c_void, frames_writte
         if !is_silent && frames > 0 && !data.is_null() && ch >= 2 {
             let len = frames as usize * ch as usize;
             let slice = std::slice::from_raw_parts_mut(data as *mut f32, len);
+            // Instrumentation: flush a step marker BEFORE the DSP so a silent
+            // crash pinpoints itself (log shows exactly how far we got).
+            let calls = GETBUFFER_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+            GETBUFFER_FRAMES.fetch_add(frames as usize, Ordering::Relaxed);
+            let want_log = calls == 1 || calls <= 5 || calls >= NEXT_LOG_AT.load(Ordering::Relaxed);
+            if want_log {
+                NEXT_LOG_AT.store(calls + 2048, Ordering::Relaxed);
+                let total = GETBUFFER_FRAMES.load(Ordering::Relaxed);
+                let pre0 = slice[0];
+                let pre1 = slice[1.min(slice.len() - 1)];
+                wlog!("rb#{calls}: client={:#x} frames={frames} ch={ch} pre=[{pre0:.4},{pre1:.4}] total={total}",
+                      this as usize);
+            }
             let process_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if ch == 2 {
                     dsp_pool::process_stereo(slice);
@@ -807,18 +820,11 @@ unsafe extern "system" fn hooked_release_buffer(this: *mut c_void, frames_writte
                 }
             }));
             if process_result.is_err() {
-                wlog!("DSP panic caught — processing skipped for this block");
-            }
-            // Heartbeat OUTSIDE any lock; sample read AFTER processing (post-DSP
-            // values prove the effect is applied).
-            let calls = GETBUFFER_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
-            GETBUFFER_FRAMES.fetch_add(frames as usize, Ordering::Relaxed);
-            if calls == 1 || calls >= NEXT_LOG_AT.load(Ordering::Relaxed) {
-                NEXT_LOG_AT.store(calls + 2048, Ordering::Relaxed);
-                let total = GETBUFFER_FRAMES.load(Ordering::Relaxed);
+                wlog!("rb#{calls}: DSP PANIC — block passed through");
+            } else if want_log {
                 let f0 = slice[0];
                 let f1 = slice[1.min(slice.len() - 1)];
-                wlog!("audio flowing (ReleaseBuffer DSP): {calls} blocks, {total} frames; post-DSP sample [{f0:.4},{f1:.4}]");
+                wlog!("rb#{calls}: post-DSP [{f0:.4},{f1:.4}]");
             }
         }
     }
