@@ -27,7 +27,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-pub const BUILD_TAG: &str = "2026-12-20-nonblocking-1";
+pub const BUILD_TAG: &str = "2026-12-20-device-geometry-1";
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static GETBUFFER_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -45,7 +45,12 @@ static SAMPLE_RATE: AtomicUsize = AtomicUsize::new(48000);
 /// Per-client channel counts learned at Initialize (client key -> ch).
 static CLIENT_CHANNELS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 /// Channel count of the most recent REAL player stream Initialize (rate-sane).
+#[allow(dead_code)]
 static PLAYER_CHANNELS: AtomicUsize = AtomicUsize::new(2);
+/// DEVICE MIX channels — the true geometry of every shared-mode GetBuffer.
+static DEVICE_MIX_CHANNELS: AtomicUsize = AtomicUsize::new(2);
+/// DEVICE MIX sample rate.
+static DEVICE_MIX_RATE: AtomicUsize = AtomicUsize::new(48000);
 
 const CLSID_MMDEVICEENUMERATOR: windows_sys::core::GUID =
     windows_sys::core::GUID::from_u128(0xbcde0395_e52f_467c_8e3d_c4579291692e);
@@ -930,7 +935,11 @@ unsafe fn read_mix_format_channels(client: *mut c_void) {
         let ch = *(fmt as *const u16).add(1);
         let rate = *(fmt as *const u32).add(1);
         CHANNELS.store(ch as usize, Ordering::Relaxed);
-        wlog!("device mix format: {ch} ch @ {rate} Hz");
+        // This is THE buffer geometry for shared-mode GetBuffer everywhere.
+        DEVICE_MIX_CHANNELS.store(ch as usize, Ordering::Relaxed);
+        DEVICE_MIX_RATE.store(rate as usize, Ordering::Relaxed);
+        crate::dsp_pool::set_sample_rate(rate as usize);
+        wlog!("device mix format: {ch} ch @ {rate} Hz (all shared buffers use this)");
         crate::com::CoTaskMemFree(fmt);
     }
 }
